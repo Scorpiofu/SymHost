@@ -1,6 +1,6 @@
 # SymHost · 个人 AI 系统开源套件
 
-这是一套运行在你自己电脑上的个人 AI 原生交互、长期记忆与算力账单底座。它不把工作流寄生在第三方聊天软件里，而是直接围绕你本机的 AI 编程与桌面环境（Google Antigravity、Claude Code、OpenAI Codex CLI），把「电脑三栏工作台、随身原生手机客户端、跨会话长期记忆检索库、全平台 Token 账单统计」打通成一套闭环，并允许你直接把代码包拖给任何 AI 改成贴合你自己业务的形态。
+这是一套运行在你自己电脑上的个人 AI 原生交互、长期记忆与算力账单底座。它不把工作流寄生在第三方聊天软件里，而是直接围绕你本机的 AI 编程与桌面环境（Google Antigravity、Claude Code、OpenAI Codex CLI、Grok Build / Cursor），把「电脑三栏工作台、随身原生手机客户端、跨会话长期记忆检索库、全平台 Token 账单统计」打通成一套闭环，并允许你直接把代码包拖给任何 AI 改成贴合你自己业务的形态。
 
 ![AI 小镇 iOS 26 原生液态玻璃随身客户端](./docs/assets/preview-ios-clean.png)
 
@@ -78,7 +78,7 @@ flowchart TD
 - **留白系统 · 轻量记忆检索库（`palimpsest/chat-recall/`，推荐首选）**
   - 依赖要求：Python 3.9+（仅用标准库内置 SQLite FTS5，无需安装 PostgreSQL）
   - 支持系统：macOS / Windows / Linux
-  - 核心能力：自动剥离工具调用与系统标签噪音，将你的原始提问与 AI 核心回答以极小体积存入本地 SQLite FTS5 + CJK Bigram 索引库；一键将记忆技能挂载进 Antigravity 与 Claude Code，并支持开启「新会话主动联想历史灵感」规则。
+  - 核心能力：自动剥离工具调用与系统标签噪音，将你的原始提问与 AI 核心回答以极小体积存入本地 SQLite FTS5 + CJK Bigram 索引库；开箱扫描 Antigravity、Claude Code、Codex 与 Grok Build / Cursor 本地会话，一键将记忆技能挂载进 Antigravity 与 Claude Code，并支持开启「新会话主动联想历史灵感」规则。
   - *进阶可选（`palimpsest/` 根目录完整平台）*：若你还需要带逐段引文溯源的每日第一人称 AI 日记阅读网站与跨月度知识回顾，可按 `palimpsest/README.md` 路线二部署完整的 FastAPI + Next.js + PostgreSQL 17（`pgvector`）平台（已内置网页端一键扫描开箱闭环与词法检索离线降级）。
 
 - **我们的 AGY（`agy-suite/`）**

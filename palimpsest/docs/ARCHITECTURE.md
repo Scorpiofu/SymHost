@@ -40,4 +40,4 @@ Transport role `user` is never blindly trusted as human diary evidence:
 ## 5. Local Semantic Knowledge & Fast FTS5 Synergy
 
 - **pgvector Knowledge Graph (`services/knowledge.py`)**: Uses local `intfloat/multilingual-e5-small` (384 dimensions) embeddings stored in PostgreSQL `pgvector` so private text never leaves the machine for semantic clustering, period reviews, or cited Q&A.
-- **`chat-recall` FTS5 Engine (`chat-recall/recall.py`)**: Standalone Python stdlib SQLite FTS5 + CJK Bigram indexer that scans local Antigravity, Claude Code, Codex, and Markdown memory directories directly (and can optionally stream clean bidirectional dialogues from Palimpsest PostgreSQL via `CHAT_RECALL_PALIMPSEST_DSN`) for sub-15ms agent memory lookups.
+- **`chat-recall` FTS5 Engine (`chat-recall/recall.py`)**: Standalone Python stdlib SQLite FTS5 + CJK Bigram indexer that scans local Antigravity, Claude Code, Codex, Grok Build / Cursor, and Markdown memory directories directly (and can optionally stream clean bidirectional dialogues from Palimpsest PostgreSQL via `CHAT_RECALL_PALIMPSEST_DSN`) for sub-15ms agent memory lookups.

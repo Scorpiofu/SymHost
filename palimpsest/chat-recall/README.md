@@ -4,10 +4,11 @@
 
 ## 核心特性
 
-1. **单机开箱直扫四大原生数据源**：
+1. **单机开箱直扫五大原生数据源**：
    - `antigravity`：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` + `conversation_summaries.db`
    - `claude_code`：`~/.claude/projects/**/*.jsonl`（自动剥离 `tool_use` / `tool_result`、`thinking` 与 `isMeta` 系统注入）
    - `codex`：`~/.codex/sessions/**/*.jsonl`（自动剥离函数调用、`reasoning` 与 `<INSTRUCTIONS>` 环境包装）
+   - `grok_build`：`~/.grok/agent-host-daemon/sessions/<sessionId>/{meta.json,session.sqlite}` 与 `~/.cursor/projects/*/agent-transcripts/` 下的 JSONL。同一 `sessionId` 只索引一次：有序 JSONL 优先，缺失时再只读打开 `session.sqlite` 提取 `user` / `assistant` 正文，并剔除 `tool-call`、system/tool 角色与 `<user_query>` 等包装标签。检索过滤可用 `-s grok_build` 或 `-s cursor`。
    - `memory_md`：`~/.claude/projects/*/memory/*.md`、`~/.agents/memory/*.md` 及 `CHAT_RECALL_MEMORY_DIRS`
 2. **跨会话主动联想与双目录 Skill 挂载**：
    - `--install-skill` 同时安装技能至 `~/.agents/skills/chat-recall/` 与 `~/.claude/skills/chat-recall/`；
@@ -56,8 +57,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSkill -EnableProa
 - `CHAT_RECALL_ANTIGRAVITY_HOME`：自定义 Antigravity 数据根目录（默认 `~/.gemini/antigravity`）
 - `CHAT_RECALL_CLAUDE_PROJECTS_DIR`：自定义 Claude Code 项目日志目录（默认 `~/.claude/projects`）
 - `CHAT_RECALL_CODEX_SESSIONS_DIR`：自定义 Codex 会话日志目录（默认 `~/.codex/sessions`）
+- `CHAT_RECALL_GROK_SESSIONS_DIR`：自定义 Grok Build 会话目录（默认 `~/.grok/agent-host-daemon/sessions`）
+- `CHAT_RECALL_CURSOR_PROJECTS_DIR`：自定义 Cursor 项目目录（默认 `~/.cursor/projects`，扫描 `*/agent-transcripts/**/*.jsonl`）
 - `CHAT_RECALL_MEMORY_DIRS`：额外 Markdown 记忆目录列表（macOS / Linux 下以英文冒号 `:` 分隔；**Windows 下以英文分号 `;` 分隔**）
 - `CHAT_RECALL_METABOT_JSONL`：额外 Bot JSONL 日志路径列表（macOS / Linux 以 `:` 分隔；**Windows 以 `;` 分隔**）
 - `CHAT_RECALL_CLAUDE_EXPORT_JSON`：可选导入 Claude 网页版导出的 `conversations.json`
 - `CHAT_RECALL_PALIMPSEST_DSN`：可选增量同步留白 PostgreSQL（例如 `postgresql://127.0.0.1:55432/palimpsest`）
 - `CHAT_RECALL_PALIMPSEST_JSONL`：可选导入留白清洗导出的 JSONL 文件
+
+## Grok Build / Cursor 说明
+
+本地 Grok Build 会话库只保存对话正文与标题、时间、工作区路径等元数据，**不包含**每轮 API `input_tokens` / `output_tokens`。因此 `chat-recall` 只做记忆检索，不会向 `ai-token-ledger` 伪造 Token 用量。
+
+单元测试（纯标准库）：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
