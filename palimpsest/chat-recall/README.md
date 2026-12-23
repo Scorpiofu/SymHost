@@ -34,6 +34,10 @@ cd chat-recall
 # 毫秒级中日英混合检索
 ~/.local/bin/recall search "FTS5 分词" --chat-only
 ~/.local/bin/recall context <conv_id> --step <step_index> -w 4
+
+# 启动仅本机可访问的零依赖网页浏览器（默认 http://127.0.0.1:8796）
+~/.local/bin/recall web
+~/.local/bin/recall web --host 127.0.0.1 --port 8796
 ```
 
 > 提示：若使用 macOS `--schedule` 后台定时同步，请勿将仓库放在 `~/Downloads`、`~/Desktop` 或 `~/Documents` 等受 macOS TCC 权限保护的目录，推荐放在 `~/Projects/` 或 `~/.local/share/`。
@@ -68,6 +72,25 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSkill -EnableProa
 ## Grok Build / Cursor 说明
 
 本地 Grok Build 会话库只保存对话正文与标题、时间、工作区路径等元数据，**不包含**每轮 API `input_tokens` / `output_tokens`。因此 `chat-recall` 只做记忆检索，不会向 `ai-token-ledger` 伪造 Token 用量。
+
+## 本地网页浏览器 `recall web`
+
+`recall web` 用 Python 标准库 `http.server` 启动只读记忆浏览器，继续读取同一份 `recall.db`，无需 pip / npm。默认绑定 `127.0.0.1:8796`，避免把对话索引暴露到局域网。
+
+页面提供：
+
+- 总消息数、会话数，以及 `grok_build` / `codex` / `claude_code` / `antigravity` / `memory_md` 分源统计
+- 「立即同步 (Sync)」按钮：`POST /api/sync` 触发增量 `sync` 并刷新计数（校验本机 Host / Origin，并要求自定义头 `X-Recall-Request: 1`）
+- 即时全文检索（复用 FTS5 + CJK Bigram），可按来源、角色、工作区过滤
+- 左侧会话列表（按最近时间排序）与右侧按时间顺序展开的对话详情；从检索命中打开时会跳到并高亮对应消息
+- 前端对用户 / 助手原文做 HTML 转义，避免 XSS
+
+```bash
+python3 recall.py web
+python3 recall.py web --host 127.0.0.1 --port 8796
+```
+
+常用接口：`GET /api/stats`、`GET /api/conversations`、`GET /api/conversations/<source:conv_id>`、`GET /api/search?q=`、`POST /api/sync`。
 
 单元测试（纯标准库）：
 
