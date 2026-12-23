@@ -1848,6 +1848,162 @@ def run_sync(db_path: str, force: bool = False, quiet: bool = False, agent_mode:
     return summary
 
 
+_TITLE_WORKSPACE_RE = re.compile(r"^\[([^\]]+)\]")
+
+
+def workspace_from_title(title: str) -> str:
+    """从会话标题前缀 `[workspace]` 提取工作区标签；没有前缀时返回空串。"""
+    if not title:
+        return ""
+    match = _TITLE_WORKSPACE_RE.match(str(title).strip())
+    return match.group(1).strip() if match else ""
+
+
+def make_conversation_id(source: str, conv_id: str) -> str:
+    return f"{source}:{conv_id}"
+
+
+def parse_conversation_id(raw_id: str, source: str | None = None) -> tuple[str | None, str]:
+    """解析 Web API 会话标识。优先 `source:conv_id`，否则把整段当作 conv_id。"""
+    text = str(raw_id or "")
+    if source:
+        prefix = f"{source}:"
+        if text.startswith(prefix):
+            return source, text[len(prefix) :]
+        return source, text
+    if ":" in text:
+        src, cid = text.split(":", 1)
+        if src and cid:
+            return src, cid
+    return None, text
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def search_index(
+    db_path: str,
+    query: str,
+    source: str | None = None,
+    role: str | None = None,
+    workspace: str | None = None,
+    limit: int = 10,
+    recent: bool = False,
+    include_memory: bool = True,
+) -> dict[str, Any]:
+    """
+    执行与 CLI `search` 相同的 FTS5 + CJK Bigram + 原文二次精校检索。
+    不打印、不 sys.exit，供 Web API 与内部调用复用。
+    """
+    fts_expr, exact_terms = build_fts_query(query)
+    if not fts_expr:
+        return {
+            "query": query,
+            "elapsed_ms": 0.0,
+            "hits": 0,
+            "results": [],
+            "total_in_db": 0,
+            "error": "empty_query",
+        }
+
+    t0 = time.perf_counter()
+    if not os.path.exists(db_path):
+        return {
+            "query": query,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "hits": 0,
+            "results": [],
+            "total_in_db": 0,
+        }
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+    try:
+        total_in_db = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+        if total_in_db == 0:
+            return {
+                "query": query,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "hits": 0,
+                "results": [],
+                "total_in_db": 0,
+            }
+
+        where = ["messages_fts MATCH ?"]
+        params: list[Any] = [fts_expr]
+
+        if source:
+            sources = _normalize_source_filters(source)
+            where.append(f"m.source IN ({','.join('?' for _ in sources)})")
+            params.extend(sources)
+        elif not include_memory:
+            where.append("m.source NOT IN ('memory_md', 'memory')")
+
+        if role:
+            where.append("m.role = ?")
+            params.append(role)
+
+        if workspace:
+            escaped = _like_escape(workspace)
+            where.append("(m.title = ? OR m.title LIKE ? ESCAPE '\\')")
+            params.extend([f"[{workspace}]", f"[{escaped}]%"])
+
+        order_sql = (
+            "m.created_at DESC, bm25(messages_fts)"
+            if recent
+            else "bm25(messages_fts, 1.0, 2.0), m.created_at DESC"
+        )
+        fetch_limit = max(limit * 6, 60)
+        sql = f"""
+            SELECT m.id, m.source, m.conv_id, m.title, m.role, m.step_index, m.created_at, m.content,
+                   bm25(messages_fts, 1.0, 2.0) AS rank
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE {' AND '.join(where)}
+            ORDER BY {order_sql}
+            LIMIT ?
+        """
+        params.append(fetch_limit)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        mid, src, cid, title, r, step_idx, created, content, rank = row
+        haystack = (title + "\n" + content).lower()
+        if all(t.lower() in haystack for t in exact_terms):
+            item_workspace = workspace_from_title(title)
+            if workspace and item_workspace != workspace:
+                continue
+            results.append(
+                {
+                    "id": mid,
+                    "source": src,
+                    "conv_id": cid,
+                    "conversation_id": make_conversation_id(src, cid),
+                    "title": title,
+                    "role": r,
+                    "step_index": step_idx,
+                    "created_at": created,
+                    "workspace": item_workspace,
+                    "rank": round(rank, 3),
+                    "snippet": make_snippet(content, exact_terms),
+                }
+            )
+            if len(results) >= limit:
+                break
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    return {
+        "query": query,
+        "elapsed_ms": elapsed_ms,
+        "hits": len(results),
+        "results": results,
+        "total_in_db": total_in_db,
+    }
+
+
 def make_snippet(content: str, terms: list[str], radius: int = 90) -> str:
     """在原文中定位首个命中词，截取干净的前后文片段。"""
     low = content.lower()
@@ -1907,69 +2063,26 @@ def run_search(
         sys.exit(1)
 
     is_agent = bool(agent_mode or not sys.stdout.isatty())
-    t0 = time.perf_counter()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-    total_in_db = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+    payload = search_index(
+        db_path,
+        query,
+        source=source,
+        role=role,
+        limit=limit,
+        recent=recent,
+        include_memory=include_memory,
+    )
+    results = []
+    for item in payload["results"]:
+        cli_item = dict(item)
+        cli_item.pop("conversation_id", None)
+        cli_item.pop("workspace", None)
+        results.append(cli_item)
+    elapsed_ms = payload["elapsed_ms"]
+    total_in_db = payload["total_in_db"]
     if total_in_db == 0 and not as_json and not is_agent:
-        conn.close()
         print(EMPTY_DB_HUMAN_GUIDE)
         return []
-
-    where = ["messages_fts MATCH ?"]
-    params: list[Any] = [fts_expr]
-
-    if source:
-        sources = _normalize_source_filters(source)
-        where.append(f"m.source IN ({','.join('?' for _ in sources)})")
-        params.extend(sources)
-    elif not include_memory:
-        where.append("m.source NOT IN ('memory_md', 'memory')")
-
-    if role:
-        where.append("m.role = ?")
-        params.append(role)
-
-    order_sql = (
-        "m.created_at DESC, bm25(messages_fts)"
-        if recent
-        else "bm25(messages_fts, 1.0, 2.0), m.created_at DESC"
-    )
-    fetch_limit = max(limit * 6, 60)
-    sql = f"""
-        SELECT m.id, m.source, m.conv_id, m.title, m.role, m.step_index, m.created_at, m.content,
-               bm25(messages_fts, 1.0, 2.0) AS rank
-        FROM messages_fts
-        JOIN messages m ON m.id = messages_fts.rowid
-        WHERE {' AND '.join(where)}
-        ORDER BY {order_sql}
-        LIMIT ?
-    """
-    params.append(fetch_limit)
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        mid, src, cid, title, r, step_idx, created, content, rank = row
-        haystack = (title + "\n" + content).lower()
-        if all(t.lower() in haystack for t in exact_terms):
-            results.append(
-                {
-                    "id": mid,
-                    "source": src,
-                    "conv_id": cid,
-                    "title": title,
-                    "role": r,
-                    "step_index": step_idx,
-                    "created_at": created,
-                    "rank": round(rank, 3),
-                    "snippet": make_snippet(content, exact_terms),
-                }
-            )
-            if len(results) >= limit:
-                break
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     if as_json:
         print(
@@ -2186,6 +2299,10 @@ def main() -> None:
     p_stats.add_argument("--json", action="store_true", help="JSON 输出")
     p_stats.add_argument("--agent", action="store_true", dest="sub_agent", help=argparse.SUPPRESS)
 
+    p_web = sub.add_parser("web", help="启动零依赖本地 Web 记忆浏览器（默认仅监听 127.0.0.1）")
+    p_web.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_web.add_argument("--port", type=int, default=8796, help="监听端口（默认 8796）")
+
     args = parser.parse_args()
     db_path = os.path.expanduser(args.db)
     agent_mode = bool(getattr(args, "agent", False) or getattr(args, "sub_agent", False))
@@ -2209,6 +2326,28 @@ def main() -> None:
         run_context(db_path, args.conv_id, step=args.step, window=args.window, as_json=args.json)
     elif args.cmd == "stats":
         run_stats(db_path, as_json=args.json, agent_mode=agent_mode)
+    elif args.cmd == "web":
+        run_web(db_path, host=args.host, port=args.port)
+
+
+def run_web(db_path: str, host: str = "127.0.0.1", port: int = 8796) -> None:
+    """启动本地 Web 浏览器。web.py 与本文件同目录，兼容 install.sh 的符号链接。"""
+    import importlib.util
+
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    web_path = Path(here) / "web.py"
+    if not web_path.is_file():
+        print(f"未找到 Web 模块: {web_path}", file=sys.stderr)
+        sys.exit(1)
+    spec = importlib.util.spec_from_file_location("chat_recall_web", web_path)
+    if spec is None or spec.loader is None:
+        print("无法加载 Web 模块", file=sys.stderr)
+        sys.exit(1)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.serve(db_path, host=host, port=port)
 
 
 if __name__ == "__main__":
