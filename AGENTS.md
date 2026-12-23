@@ -16,7 +16,7 @@
    - `antigravity-zh/`：macOS 桌面端 CDP 实时中文翻译引擎（`engine/` + 词库 `dict/`）与原生 Swift 菜单栏应用（`menubar/AntigravityZH.swift`，打包脚本 `menubar/build.sh` 会将 `engine/` 与 `dict/` 封入 `.app/Contents/Resources/`）。
 
 3. `palimpsest/` — 留白个人记忆检索库与日记平台
-   - `chat-recall/`：**零外部依赖主推模块**。单文件 Python 标准库 SQLite FTS5 + CJK Bigram 毫秒级记忆检索引擎（`recall.py`），直扫本机 `~/.gemini/antigravity/brain`、`~/.claude/projects`、`~/.codex/sessions` 与 Markdown 记忆目录。
+   - `chat-recall/`：**零外部依赖主推模块**。单文件 Python 标准库 SQLite FTS5 + CJK Bigram 毫秒级记忆检索引擎（`recall.py`），直扫本机 `~/.gemini/antigravity/brain`、`~/.claude/projects`、`~/.codex/sessions`、`~/.grok/agent-host-daemon/sessions`、`~/.cursor/projects/*/agent-transcripts` 与 Markdown 记忆目录。
    - `backend/` + `frontend/`：FastAPI + Next.js + PostgreSQL 17（`pgvector`）全功能归档与引文溯源日记阅读平台。
 
 4. `ai-token-ledger/` — 全平台本地 Token 消耗与官方 API 等额账单核算

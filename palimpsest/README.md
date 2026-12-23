@@ -8,8 +8,8 @@
 
 ### 路线一（推荐 95% 用户 · 10 秒零依赖）：单文件 `chat-recall` 本地记忆检索库
 
-- **适合谁**：希望本机的 Antigravity、Claude Code、Codex 拥有**跨会话毫秒级历史记忆与过往灵感主动联想**，不想装数据库、不想配环境、零大模型 Token 消耗。
-- **技术底座**：单文件纯 Python 3.10+ 标准库（内置 `sqlite3` FTS5 + CJK Bigram 双字索引 + 原文二次精校），开箱自动去噪扫描本机 `~/.gemini/antigravity`、`~/.claude/projects`、`~/.codex/sessions` 与 Markdown 记忆库。
+- **适合谁**：希望本机的 Antigravity、Claude Code、Codex、Grok Build / Cursor 拥有**跨会话毫秒级历史记忆与过往灵感主动联想**，不想装数据库、不想配环境、零大模型 Token 消耗。
+- **技术底座**：单文件纯 Python 3.10+ 标准库（内置 `sqlite3` FTS5 + CJK Bigram 双字索引 + 原文二次精校），开箱自动去噪扫描本机 `~/.gemini/antigravity`、`~/.claude/projects`、`~/.codex/sessions`、`~/.grok/agent-host-daemon/sessions`、`~/.cursor/projects/*/agent-transcripts` 与 Markdown 记忆库。
 
 **macOS / Linux 10 秒安装：**
 

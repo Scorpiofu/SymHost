@@ -6,7 +6,7 @@
 
 - **`chat-recall/`（零依赖毫秒检索库）**：
   - 核心代码：`chat-recall/recall.py`（**必须保持 100% Python 标准库零第三方依赖**，不引入任何 `pip` 包）。
-  - 适用场景：用户只想让本机 AI 助手检索某一新工具（如 Cursor SQLite、Windsurf、Obsidian 笔记、微信导出 JSONL 等）的历史对话。
+  - 适用场景：用户只想让本机 AI 助手检索某一新工具（如 Grok Build / Cursor 本地会话、Windsurf、Obsidian 笔记、微信导出 JSONL 等）的历史对话。
 - **`backend/` + `frontend/`（全功能留白平台）**：
   - 核心代码：`backend/palimpsest/`（FastAPI + PostgreSQL 17 + `pgvector`）与 `frontend/`（Next.js App Router）。
   - 适用场景：用户需要 SHA-256 原始字节溯源、每日确定性日志、带逐段证据引用的第一人称 AI 日记及跨月度/年度知识图谱。
@@ -52,8 +52,9 @@
 ## 4. 修改后必跑的本地验证清单
 
 ```bash
-# 1. 验证 chat-recall 语法与同步检索
+# 1. 验证 chat-recall 语法、同步检索与单元测试
 python3 chat-recall/recall.py --help
+python3 -m unittest discover -s chat-recall/tests -v
 
 # 2. 运行后端核心单元测试（无需启动 PostgreSQL 即可跑完 110+ 项单测）
 PYTHONPATH=backend pytest backend/tests/unit -q

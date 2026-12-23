@@ -1,6 +1,6 @@
 ---
 name: chat-recall
-description: "本地全端 AI 历史对话与记忆毫秒级全文检索（SQLite FTS5 + CJK Bigram，覆盖 Antigravity / Claude Code / Codex / Markdown 记忆库）。当用户问『之前聊过』『上次怎么修的』『翻原话』『查旧会话』时触发。"
+description: "本地全端 AI 历史对话与记忆毫秒级全文检索（SQLite FTS5 + CJK Bigram，覆盖 Antigravity / Claude Code / Codex / Grok Build / Cursor / Markdown 记忆库）。当用户问『之前聊过』『上次怎么修的』『翻原话』『查旧会话』时触发。"
 ---
 
 # chat-recall · 本地全端历史对话毫秒级全文检索
@@ -12,6 +12,7 @@ description: "本地全端 AI 历史对话与记忆毫秒级全文检索（SQLit
 - `antigravity`：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` 与 `conversation_summaries.db` 双向纯净原话
 - `claude_code`：`~/.claude/projects/**/*.jsonl` 双向对话（自动剔除 `tool_use` / `tool_result` 与 `isMeta` 系统注入）
 - `codex`：`~/.codex/sessions/**/*.jsonl` 双向对话（自动剔除函数调用、`reasoning` 与环境上下文注入）
+- `grok_build`：`~/.grok/agent-host-daemon/sessions/<sessionId>/`（`meta.json` + 只读 `session.sqlite`）与 `~/.cursor/projects/*/agent-transcripts/` JSONL；同一会话去重，优先有序 transcript，检索可用 `-s grok_build` 或 `-s cursor`
 - `memory_md`：`~/.claude/projects/*/memory/*.md`、`~/.agents/memory/*.md` 及 `CHAT_RECALL_MEMORY_DIRS` 指定的 Markdown 记忆文档
 - 可选扩展：`metabot`、`claude_export`（Claude 网页导出 JSON）、`palimpsest`（留白 PostgreSQL / JSONL 增量同步）
 
@@ -25,7 +26,7 @@ recall search "SQLite FTS5"
 recall search "部署 端口" --chat-only --recent -n 10
 
 # 按指定来源与角色精确过滤（只看 AI 历史给出的技术方案）
-recall search "migration" -s claude_code,codex,antigravity -r assistant -n 10
+recall search "migration" -s claude_code,codex,antigravity,grok_build -r assistant -n 10
 
 # 检索前先执行一次增量刷新（捕获刚刚几分钟内的新对话）
 recall search "重构方案" --sync --chat-only

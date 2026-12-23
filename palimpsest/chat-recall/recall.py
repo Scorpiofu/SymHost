@@ -2,12 +2,15 @@
 """
 chat-recall: 零外部依赖的本地全端 AI 对话与记忆 SQLite FTS5 毫秒级检索引擎。
 
-单机开箱直扫四大原生数据源（支持环境变量覆盖目录）：
+单机开箱直扫五大原生数据源（支持环境变量覆盖目录）：
   1. antigravity  — ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
                     + conversation_summaries.db（标题/时间元数据与无 transcript 旧会话兜底）
   2. claude_code  — ~/.claude/projects/**/*.jsonl（提取 user/assistant 纯净对话，剔除 tool_use/tool_result 与 isMeta 注入）
   3. codex        — ~/.codex/sessions/**/*.jsonl（提取 user/assistant 对话，剔除函数调用、reasoning 与指令包装）
-  4. memory_md    — ~/.claude/projects/*/memory/*.md、~/.agents/memory/*.md 及 CHAT_RECALL_MEMORY_DIRS
+  4. grok_build   — ~/.grok/agent-host-daemon/sessions/<id>/{meta.json,session.sqlite}
+                    + ~/.cursor/projects/*/agent-transcripts/**/*.jsonl
+                    （同一 sessionId 优先有序 JSONL，sqlite 只读打开，剔除 tool-call / system / tool）
+  5. memory_md    — ~/.claude/projects/*/memory/*.md、~/.agents/memory/*.md 及 CHAT_RECALL_MEMORY_DIRS
 
 可选扩展数据源（按环境变量按需启用）：
   5. metabot       — ~/.metabot/{sessions.db,activity.db} 及 CHAT_RECALL_METABOT_JSONL
@@ -43,7 +46,7 @@ DEFAULT_DB = os.environ.get("CHAT_RECALL_DB") or os.path.expanduser(
 )
 
 EMPTY_DB_HUMAN_GUIDE = (
-    "尚未在 ~/.gemini / ~/.claude / ~/.codex 发现本地对话记录，"
+    "尚未在 ~/.gemini / ~/.claude / ~/.codex / ~/.grok / ~/.cursor 发现本地对话记录，"
     "开启任意一段 AI 对话后再运行 recall sync 即可检索。"
 )
 
@@ -56,13 +59,29 @@ _AG_TAG_STRIP_RE = re.compile(
     r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)[^>]*>"
 )
 _XML_NOISE_BLOCK_RE = re.compile(
-    r"<(?:system-reminder|task-notification|environment_context|INSTRUCTIONS|"
+    r"<(?:system-reminder|system_reminder|task-notification|environment_context|INSTRUCTIONS|"
     r"permissions instructions|recommended_plugins|command-name|command-message|"
     r"command-args|local-command-stdout)>.*?"
-    r"</(?:system-reminder|task-notification|environment_context|INSTRUCTIONS|"
+    r"</(?:system-reminder|system_reminder|task-notification|environment_context|INSTRUCTIONS|"
     r"permissions instructions|recommended_plugins|command-name|command-message|"
     r"command-args|local-command-stdout)>",
     re.DOTALL | re.IGNORECASE,
+)
+_GROK_SYSTEM_BLOCK_RE = re.compile(
+    r"<(?:system_reminder|system-reminder|user_info|communication|rules|"
+    r"agent_skills|available_tools|dynamic_tools|dynamic_tool_namespaces|"
+    r"environment_state|cloud_task_instructions|timestamp)>.*?"
+    r"</(?:system_reminder|system-reminder|user_info|communication|rules|"
+    r"agent_skills|available_tools|dynamic_tools|dynamic_tool_namespaces|"
+    r"environment_state|cloud_task_instructions|timestamp)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_GROK_WRAPPER_TAG_RE = re.compile(
+    r"</?(?:user_query|user_info|system_reminder|system-reminder|communication|"
+    r"timestamp|attached_files|agent_transcripts|open_and_recently_viewed_files|"
+    r"git_status|todo_list|always_applied_workspace_rules|user_rules|"
+    r"agent_skills|available_tools|dynamic_tools)[^>]*>",
+    re.IGNORECASE,
 )
 _FILE_ATTACHMENT_HINT_RE = re.compile(
     r"\n*\[(?:Image|File) saved at: [^\]]+\]\s*(?:Please use the Read tool[^\n]*)?",
@@ -82,11 +101,15 @@ _EXCLUDED_PATH_PARTS = {
 _TOOL_BLOCK_TYPES = {
     "tool_use",
     "tool_result",
+    "tool-call",
+    "tool_call",
+    "tool-result",
     "function_call",
     "function_call_output",
     "custom_tool_call",
     "custom_tool_call_output",
 }
+_SHA256_HEX_RE = re.compile(r"\b[a-fA-F0-9]{64}\b")
 _PRIVATE_BLOCK_TYPES = {"thinking", "reasoning", "redacted_thinking"}
 _SKIP_TEXT_PREFIXES = (
     "# AGENTS.md instructions",
@@ -268,6 +291,17 @@ def clean_dialogue_text(text: str) -> str:
         if cleaned.startswith(prefix):
             return ""
     return cleaned
+
+
+def clean_grok_dialogue_text(text: str) -> str:
+    """剥离 Grok Build / Cursor 会话中的系统包装块，并去掉 user_query 等外壳标签。"""
+    cleaned = clean_dialogue_text(text)
+    if not cleaned:
+        return ""
+    cleaned = _GROK_SYSTEM_BLOCK_RE.sub("", cleaned)
+    cleaned = _GROK_WRAPPER_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return clean_dialogue_text(cleaned)
 
 
 def extract_content_text(content: Any) -> tuple[str, bool]:
@@ -890,7 +924,381 @@ def sync_codex(conn: sqlite3.Connection, force: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 4. Markdown 记忆库原生自动发现采集器 (memory_md)
+# 4. Grok Build / Cursor 原生增量采集器
+#    ~/.grok/agent-host-daemon/sessions/<id>/{meta.json,session.sqlite}
+#    ~/.cursor/projects/*/agent-transcripts/**/*.jsonl
+# ---------------------------------------------------------------------------
+
+
+def _open_sqlite_readonly(db_path: str) -> sqlite3.Connection | None:
+    """以只读 URI 打开 SQLite，避免锁住或改写正在运行的桌面端会话库。"""
+    try:
+        uri_base = Path(db_path).expanduser().resolve().as_uri()
+    except OSError:
+        uri_base = "file:" + os.path.abspath(os.path.expanduser(db_path))
+    for extra in ("mode=ro", "mode=ro&immutable=1"):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"{uri_base}?{extra}", uri=True, timeout=5.0)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            return conn
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None
+
+
+def _decode_sqlite_json(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, bytes):
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(value, str):
+        text = value
+    else:
+        return None
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        return json.loads(stripped)
+    except Exception:
+        return None
+
+
+def _combined_stat(paths: list[Path]) -> tuple[float, int] | None:
+    mtime = 0.0
+    size = 0
+    seen = False
+    for path in paths:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        seen = True
+        if st.st_mtime > mtime:
+            mtime = st.st_mtime
+        size += int(st.st_size)
+    if not seen:
+        return None
+    return mtime, size
+
+
+def _load_json_file(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _grok_workspace_label(workspace_paths: Any) -> str:
+    if isinstance(workspace_paths, list):
+        for item in workspace_paths:
+            if isinstance(item, str) and item.strip():
+                base = os.path.basename(item.rstrip("/\\"))
+                if base:
+                    return base
+    return "grok"
+
+
+def _grok_session_title(meta: dict[str, Any], listing: dict[str, Any], first_user: str) -> str:
+    title = ""
+    for src in (meta, listing):
+        raw = src.get("title")
+        if isinstance(raw, str) and raw.strip():
+            title = raw.strip()
+            break
+    if not title and first_user:
+        title = first_user.splitlines()[0][:60].strip()
+    label = _grok_workspace_label(meta.get("workspacePaths"))
+    return f"[{label}] {title}".strip() if title else f"[{label}]"
+
+
+def _extract_grok_message(obj: Any) -> tuple[str, str, str] | None:
+    if not isinstance(obj, dict):
+        return None
+    role = str(obj.get("role") or "").lower()
+    content: Any = obj.get("content")
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        role = str(msg.get("role") or role).lower()
+        if content is None:
+            content = msg.get("content")
+    if role not in {"user", "assistant"}:
+        return None
+    text, only_tool = extract_content_text(content)
+    text = clean_grok_dialogue_text(text)
+    if only_tool or not text:
+        return None
+    created = normalize_iso(
+        obj.get("createdAtMs")
+        or obj.get("created_at")
+        or obj.get("timestamp")
+        or obj.get("createdAt")
+        or (msg.get("createdAtMs") if isinstance(msg, dict) else None)
+    )
+    return role, created, text
+
+
+def _collect_manifest_hashes(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        low = obj.strip().lower()
+        if low.startswith("agentkv:blob:"):
+            out.append(low.split(":")[-1])
+            return
+        for match in _SHA256_HEX_RE.finditer(obj):
+            out.append(match.group(0).lower())
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            _collect_manifest_hashes(item, out)
+        return
+    if isinstance(obj, dict):
+        for value in obj.values():
+            _collect_manifest_hashes(value, out)
+
+
+def _read_grok_sqlite_messages(sqlite_path: Path) -> tuple[list[tuple[str, str, str]], dict[str, Any]]:
+    listing: dict[str, Any] = {}
+    conn = _open_sqlite_readonly(str(sqlite_path))
+    if conn is None:
+        return [], listing
+    blobs: dict[str, tuple[int, tuple[str, str, str]]] = {}
+    manifest_hashes: list[str] = []
+    try:
+        try:
+            item_rows = conn.execute("SELECT key, value FROM ItemTable").fetchall()
+        except sqlite3.Error:
+            item_rows = []
+        for key, value in item_rows:
+            decoded = _decode_sqlite_json(value)
+            key_s = str(key or "")
+            if key_s == "agentHost:listingProjection" and isinstance(decoded, dict):
+                listing = decoded
+            elif key_s == "agentHost:sessionManifest":
+                _collect_manifest_hashes(decoded, manifest_hashes)
+
+        try:
+            kv_rows = conn.execute(
+                "SELECT rowid, key, value FROM cursorDiskKV WHERE key LIKE 'agentKv:blob:%'"
+            ).fetchall()
+        except sqlite3.Error:
+            kv_rows = []
+        for rowid, key, value in kv_rows:
+            decoded = _decode_sqlite_json(value)
+            extracted = _extract_grok_message(decoded)
+            if extracted is None:
+                continue
+            key_s = str(key or "")
+            blob_id = key_s.split(":")[-1].lower() if key_s else str(rowid)
+            blobs[blob_id] = (_safe_int(rowid, 0), extracted)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for blob_id in manifest_hashes:
+        if blob_id in blobs and blob_id not in seen:
+            ordered_ids.append(blob_id)
+            seen.add(blob_id)
+    remaining = [bid for bid in blobs if bid not in seen]
+    remaining.sort(
+        key=lambda bid: (
+            blobs[bid][1][1] or "",
+            blobs[bid][0],
+        )
+    )
+    ordered_ids.extend(remaining)
+    return [blobs[bid][1] for bid in ordered_ids], listing
+
+
+def _read_cursor_jsonl_messages(path: Path) -> list[tuple[str, str, str]]:
+    turns: list[tuple[str, str, str]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                extracted = _extract_grok_message(obj)
+                if extracted is None:
+                    continue
+                if turns and turns[-1][0] == extracted[0] and turns[-1][2] == extracted[2]:
+                    continue
+                turns.append(extracted)
+    except OSError:
+        return []
+    return turns
+
+
+def _discover_grok_session_dirs(sessions_dir: Path) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    try:
+        if not sessions_dir.is_dir():
+            return found
+        children = list(sessions_dir.iterdir())
+    except OSError:
+        return found
+    for child in children:
+        try:
+            if child.is_dir() and _is_safe_log_path(child):
+                found[child.name] = child
+        except OSError:
+            continue
+    return found
+
+
+def _cursor_transcript_session_id(path: Path) -> str:
+    if path.parent.name != "agent-transcripts" and path.stem == path.parent.name:
+        return path.parent.name
+    return path.stem
+
+
+def _discover_cursor_transcripts(projects_dir: Path) -> dict[str, Path]:
+    ranked: dict[str, tuple[int, float, Path]] = {}
+    try:
+        if not projects_dir.is_dir():
+            return {}
+    except OSError:
+        return {}
+    patterns = ("*/agent-transcripts/*.jsonl", "*/agent-transcripts/*/*.jsonl")
+    for pattern in patterns:
+        try:
+            matches = list(projects_dir.glob(pattern))
+        except OSError:
+            continue
+        for path in matches:
+            try:
+                if not path.is_file() or not _is_safe_log_path(path):
+                    continue
+                st = path.stat()
+            except OSError:
+                continue
+            session_id = _cursor_transcript_session_id(path)
+            if not session_id:
+                continue
+            nested = 1 if path.parent.name == session_id else 0
+            prev = ranked.get(session_id)
+            candidate = (nested, st.st_mtime, path)
+            if prev is None or candidate[:2] > prev[:2]:
+                ranked[session_id] = candidate
+    return {sid: item[2] for sid, item in ranked.items()}
+
+
+def sync_grok_build(conn: sqlite3.Connection, force: bool = False) -> dict:
+    sessions_dir = Path(
+        _env_path("CHAT_RECALL_GROK_SESSIONS_DIR", "~/.grok/agent-host-daemon/sessions")
+    )
+    projects_dir = Path(_env_path("CHAT_RECALL_CURSOR_PROJECTS_DIR", "~/.cursor/projects"))
+    stats = {"files_checked": 0, "files_updated": 0, "msgs_added": 0}
+
+    grok_dirs = _discover_grok_session_dirs(sessions_dir)
+    transcripts = _discover_cursor_transcripts(projects_dir)
+    session_ids = sorted(set(grok_dirs) | set(transcripts))
+    active_keys: set[str] = set()
+
+    for session_id in session_ids:
+        grok_dir = grok_dirs.get(session_id)
+        jsonl_path = transcripts.get(session_id)
+        meta_path = grok_dir / "meta.json" if grok_dir is not None else None
+        sqlite_path = grok_dir / "session.sqlite" if grok_dir is not None else None
+
+        tracked: list[Path] = []
+        if meta_path is not None:
+            tracked.append(meta_path)
+        if sqlite_path is not None:
+            tracked.append(sqlite_path)
+        if jsonl_path is not None:
+            tracked.append(jsonl_path)
+        combined = _combined_stat(tracked)
+        if combined is None:
+            continue
+
+        stats["files_checked"] += 1
+        source_key = f"grok_build:{session_id}"
+        active_keys.add(source_key)
+        mtime, size = combined
+        if not need_sync(conn, source_key, mtime, size, force):
+            continue
+
+        meta = _load_json_file(meta_path) if meta_path is not None else {}
+        listing: dict[str, Any] = {}
+        turns: list[tuple[str, str, str]] = []
+        used_jsonl = False
+        if jsonl_path is not None:
+            turns = _read_cursor_jsonl_messages(jsonl_path)
+            used_jsonl = bool(turns)
+        if not used_jsonl and sqlite_path is not None:
+            try:
+                sqlite_exists = sqlite_path.is_file()
+            except OSError:
+                sqlite_exists = False
+            if sqlite_exists:
+                turns, listing = _read_grok_sqlite_messages(sqlite_path)
+        elif sqlite_path is not None:
+            try:
+                if sqlite_path.is_file():
+                    _, listing = _read_grok_sqlite_messages(sqlite_path)
+            except OSError:
+                listing = {}
+
+        fallback_ts = (
+            normalize_iso(meta.get("updatedAtMs") or meta.get("createdAtMs") or listing.get("updatedAtMs"))
+            or normalize_iso(mtime)
+        )
+        first_user = ""
+        records: list[tuple] = []
+        for idx, (role, created, text) in enumerate(turns):
+            if role == "user" and not first_user:
+                first_user = text
+            records.append(
+                (
+                    "grok_build",
+                    session_id,
+                    "",
+                    role,
+                    idx,
+                    created or fallback_ts,
+                    text,
+                    source_key,
+                )
+            )
+
+        title = _grok_session_title(meta, listing, first_user)
+        records = [(r[0], r[1], title, r[3], r[4], r[5], r[6], r[7]) for r in records]
+
+        delete_by_source_key(conn, source_key)
+        stats["msgs_added"] += insert_messages(conn, records)
+        mark_synced(conn, source_key, mtime, size)
+        stats["files_updated"] += 1
+
+    prune_removed_keys(conn, "grok_build:", active_keys)
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# 5. Markdown 记忆库原生自动发现采集器 (memory_md)
 # ---------------------------------------------------------------------------
 
 
@@ -990,7 +1398,7 @@ def sync_memory_docs(conn: sqlite3.Connection, force: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 5. 可选扩展数据源（MetaBot / Claude Web 导出 / Palimpsest PostgreSQL & JSONL）
+# 6. 可选扩展数据源（MetaBot / Claude Web 导出 / Palimpsest PostgreSQL & JSONL）
 # ---------------------------------------------------------------------------
 
 
@@ -1406,6 +1814,7 @@ def run_sync(db_path: str, force: bool = False, quiet: bool = False, agent_mode:
         summary["antigravity"] = sync_antigravity(conn, force=force)
         summary["claude_code"] = sync_claude_code(conn, force=force)
         summary["codex"] = sync_codex(conn, force=force)
+        summary["grok_build"] = sync_grok_build(conn, force=force)
         summary["memory_md"] = sync_memory_docs(conn, force=force)
         metabot_res = sync_metabot(conn, force=force)
         if metabot_res["files_checked"] > 0:
@@ -1470,6 +1879,8 @@ def _normalize_source_filters(source: str) -> list[str]:
             expanded.extend(["memory_md", "memory"])
         elif s == "claude":
             expanded.extend(["claude_code", "claude_export"])
+        elif s in {"cursor", "grok"}:
+            expanded.append("grok_build")
         else:
             expanded.append(s)
     return list(dict.fromkeys(expanded))
@@ -1748,7 +2159,7 @@ def main() -> None:
     p_search.add_argument(
         "-s",
         "--source",
-        help="过滤来源：antigravity,claude_code,codex,memory_md,metabot,claude_export,palimpsest",
+        help="过滤来源：antigravity,claude_code,codex,grok_build,cursor,memory_md,metabot,claude_export,palimpsest",
     )
     p_search.add_argument("-r", "--role", help="过滤角色：user,assistant,event,doc")
     p_search.add_argument("-n", "--limit", type=int, default=10, help="返回条数（默认 10）")
